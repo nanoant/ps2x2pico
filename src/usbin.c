@@ -95,7 +95,138 @@ struct {
 struct {
   u8 report_count;
   hid_report_info_t report_info[MAX_REPORT];
+  u16 vid;
+  u16 pid;
 } hid_info[CFG_TUH_HID];
+
+/* 8BitDo Wireless Adapter 2 in PSC mode (firmware v1.07) support
+
+NOTE: Newer 8BitDo firmware such as v1.10 does not work, causes tinyusb panics,
+freezes and resets. This has been built with v2.2.0 pico-sdk upgraded to
+the latest v0.20.0 tinyusb.
+
+Mapping any controller to Playstation 1 Classic controller VID 0x054c PID 0x0cda.
+Left stick is mapped by 8BitDo to D-pad, right stick is ignored.
+
+       4                    5
+       6                    7
+           8            9
+       c                    0
+     a   b                3   1
+       d                    2
+
+In this mode 8BitDo sends 2 byte (16-bit) updates with following bits:
+
+[0] Y triangle
+[1] B circle
+[2] A cross
+[3] X square
+[4] LT
+[5] RT
+[6] LB
+[7] RB
+[8] share
+[9] options
+[10:a] < left   (needs bit-flip to make this bit on when left, see code)
+[11:b] > right
+[12:c] ^ up     (needs bit-flip to make this bit on when up, see code)
+[13:d] v down
+ */
+
+#define SONY_PSC_VID 0x054c
+#define SONY_PSC_PID 0x0cda
+
+typedef struct {
+  u8 modifier;
+  u8 scancode;
+} ps_to_scancode_t;
+
+u8 curr_ps_map = 0;
+
+/* Very crude mapping of HID report bits to desired HID keyboard buttons.
+
+https://forum.arduino.cc/t/hid-keyboard-key-codes/1011438
+
+Uses 4 sets switchable by Share+4 action buttons, with exception to 0x80+i values
+mapping to modifier bits instead (see code).
+*/
+struct {
+  u8 ps_to_scancode[16];
+} ps_map[4] = {
+  {{ // [0] Generic (^-triangle)
+    /* [0]  ^-triangle (Y) */ 40, // enter
+    /* [1]  O-circle   (B) */ 96, // 8-up (jump)
+    /* [2]  x-cross    (A) */ 44, // space (jump alt.)
+    /* [3] [ ]-square  (X) */ 0x80, // L-ctrl (attack)
+    /* [4] LT              */ 0x82, // L-alt (strafe, attack)
+    /* [5] RT              */ 0x80, // L-ctrl (attack)
+    /* [6] LB              */ 0x81, // L-shift (mod)
+    /* [7] RB              */ 0x81, // L-shift (mod)
+    /* [8] share           */ 83, // num-lock (special with +option)
+    /* [9] options         */ 41, // ESC
+    /* [10:a] < left       */ 92, // 4-left
+    /* [11:b] > right      */ 94, // 6-right
+    /* [12:c] ^ up         */ 96, // 8-up
+    /* [13:d] v down       */ 90, // 2-down
+    0, 0
+  }},
+  {{ // [1] Esctatica (O-circle)
+    /* [0]  ^-triangle (Y) */ 62, // F5 (normal)
+    /* [1]  O-circle   (B) */ 66, // F9 (run)
+    /* [2]  x-cross    (A) */ 93, // 5-center (dodge)
+    /* [3] [ ]-square  (X) */ 58, // F1 (sneak)
+    /* [4] LT              */ 89, // 1-down-left (pick-up left)
+    /* [5] RT              */ 91, // 3-down-right (pick-up right)
+    /* [6] LB              */ 95, // 7-up-left (attack left)
+    /* [7] RB              */ 97, // 9-up-right (attack right)
+    /* [8] share           */ 83, // num-lock (special with +option)
+    /* [9] options         */ 41, // ESC
+    /* [10:a] < left       */ 92, // 4-left
+    /* [11:b] > right      */ 94, // 6-right
+    /* [12:c] ^ up         */ 96, // 8-up
+    /* [13:d] v down       */ 90, // 2-down
+    0, 0
+  }},
+  {{ // [2] Mortal (x-cross)
+    /* [0]  ^-triangle (Y) */ 8,  // E
+    /* [1]  O-circle   (B) */ 7,  // D
+    /* [2]  x-cross    (A) */ 22, // S
+    /* [3] [ ]-square  (X) */ 26, // W
+    /* [4] LT              */ 20, // Q
+    /* [5] RT              */ 4,  // A
+    /* [6] LB              */ 21, // R
+    /* [7] RB              */ 9,  // F
+    /* [8] share           */ 83, // num-lock (special with +option)
+    /* [9] options         */ 58, // F1
+    /* [10:a] < left       */ 80, // left
+    /* [11:b] > right      */ 79, // right
+    /* [12:c] ^ up         */ 82, // up
+    /* [13:d] v down       */ 81, // down
+    0, 0
+  }},
+  {{ // [3] LBA 1 & 2 ([ ]-square)
+    /* [0]  ^-triangle (Y) */ 40,   // enter
+    /* [1]  O-circle   (B) */ 42,   // backspace (change camera)
+    /* [2]  x-cross    (A) */ 44,   // space
+    /* [3] [ ]-square  (X) */ 0x82, // L-alt (attack)
+    /* [4] LT              */ 27,   // X (dodge)
+    /* [5] RT              */ 0x82, // L-alt (attack)
+    /* [6] LB              */ 0x81, // L-shift (inventory)
+    /* [7] RB              */ 0x80, // L-ctrl (health status / mode)
+    /* [8] share           */ 83,   // num-lock (special with +option)
+    /* [9] options         */ 41, // ESC
+    /* [10:a] < left       */ 80, // left
+    /* [11:b] > right      */ 79, // right
+    /* [12:c] ^ up         */ 82, // up
+    /* [13:d] v down       */ 81, // down
+    0, 0
+  }}};
+
+#if 0
+#define LOG(fmt, ...) printf(fmt, ##__VA_ARGS__)
+#else
+#define LOG(fmt, ...)
+#endif
 
 bool hid_parse_find_bit_item_by_page(hid_report_info_t* report_info_arr, u8 type, u16 page, u8 bit, const hid_report_item_t **item) {
   for(u8 i = 0; i < report_info_arr->num_items; i++) {
@@ -185,6 +316,7 @@ u8 hid_parse_report_descriptor(hid_report_info_t* report_info_arr, u8 arr_count,
 
   tu_memclr(report_info_arr, arr_count * sizeof(tuh_hid_report_info_t));
 
+  u8 report_id_set = 0;
   u8 report_num = 0;
   hid_report_info_t* info = report_info_arr;
 
@@ -240,6 +372,29 @@ u8 hid_parse_report_descriptor(hid_report_info_t* report_info_arr, u8 arr_count,
                     info->item[info->num_items + i].attributes.usage = info->item[info->num_items + i - 1].attributes.usage;
                   }
                 }
+                LOG(
+                  "  [%d] "
+                  "bit offset: %d, "
+                  "size: %d, "
+                  "count: %d | "
+                  "item type: %d | "
+                  "attr logical "
+                  "min: %ld, "
+                  "max: %ld, "
+                  "attr physical "
+                  "min: %ld, "
+                  "max: %ld, "
+                  "usage page: %d\n",
+                  info->num_items + i,
+                  info->item[info->num_items + i].bit_offset,
+                  info->item[info->num_items + i].bit_size,
+                  info->item[info->num_items + i].bit_count,
+                  info->item[info->num_items + i].item_type,
+                  info->item[info->num_items + i].attributes.logical.min,
+                  info->item[info->num_items + i].attributes.logical.max,
+                  info->item[info->num_items + i].attributes.physical.min,
+                  info->item[info->num_items + i].attributes.physical.max,
+                  info->item[info->num_items + i].attributes.usage.page);
               }
               offset += ri_report_size;
             }
@@ -248,12 +403,15 @@ u8 hid_parse_report_descriptor(hid_report_info_t* report_info_arr, u8 arr_count,
           break;
 
           case RI_MAIN_COLLECTION:
+            LOG(">>>>> [%d]\n", ri_collection_depth);
             ri_collection_depth++;
           break;
 
           case RI_MAIN_COLLECTION_END:
             ri_collection_depth--;
+            LOG("<<<<< [%d]\n", ri_collection_depth);
             if(ri_collection_depth == 0) {
+              LOG("----- [%d] report_id: %d\n", report_num, info->report_id);
               info++;
               report_num++;
             }
@@ -268,6 +426,10 @@ u8 hid_parse_report_descriptor(hid_report_info_t* report_info_arr, u8 arr_count,
               info->usage_page = data;
             }
             ri_global_usage_page = data;
+            LOG("ri_global_usage_page: %d\n", ri_global_usage_page);
+            if (report_num == 0 && ri_global_usage_page == 12) {
+              return 0;
+            }
           break;
 
           case RI_GLOBAL_LOGICAL_MIN:
@@ -283,13 +445,22 @@ u8 hid_parse_report_descriptor(hid_report_info_t* report_info_arr, u8 arr_count,
             ri_global_physical_max = sdata;
           break;
           case RI_GLOBAL_REPORT_ID:
+            if(report_id_set) {
+              LOG("----- [%d] report_id: %d\n", report_num, info->report_id);
+              info++;
+              report_num++;
+            }
+            report_id_set = 1;
             info->report_id = data;
+            LOG("info->report_id: %d\n", info->report_id);
           break;
           case RI_GLOBAL_REPORT_SIZE:
             ri_report_size = data;
+            LOG("ri_report_size: %d\n", ri_report_size);
           break;
           case RI_GLOBAL_REPORT_COUNT:
             ri_report_count = data;
+            LOG("ri_report_count: %d\n", ri_report_count);
           break;
         }
       break;
@@ -511,8 +682,14 @@ void tuh_hid_mount_cb(u8 dev_addr, u8 instance, u8 const* desc_report, u16 desc_
   printf("\nHID(%d,%d,%s) mounted\n", dev_addr, instance, hidprotostr);
   printf(" VID: %04x  PID: %04x\n", vid, pid);
 
+  hid_info[instance].vid = vid;
+  hid_info[instance].pid = pid;
   hid_info[instance].report_count = hid_parse_report_descriptor(hid_info[instance].report_info, MAX_REPORT, desc_report, desc_len);
   printf(" HID has %u reports\n", hid_info[instance].report_count);
+
+  if (hid_info[instance].report_count == 0) {
+    return;
+  }
 
   /*u16 temp_buf[128];
 
@@ -559,12 +736,15 @@ void tuh_hid_umount_cb(u8 dev_addr, u8 instance) {
 }
 
 void tuh_hid_report_received_cb(u8 dev_addr, u8 instance, u8 const* report, u16 len) {
+  LOG(":");
   hid_report_info_t* rpt_info_arr = hid_info[instance].report_info;
   hid_report_info_t* rpt_info = NULL;
 
   if(hid_info[instance].report_count == 1 && rpt_info_arr[0].report_id == 0) {
+    LOG("#");
     rpt_info = &rpt_info_arr[0];
   } else {
+    LOG("%d", report[0]);
     u8 const rpt_id = report[0];
     for(u8 i = 0; i < hid_info[instance].report_count; i++) {
       if(rpt_id == rpt_info_arr[i].report_id) {
@@ -576,9 +756,9 @@ void tuh_hid_report_received_cb(u8 dev_addr, u8 instance, u8 const* report, u16 
     len--;
   }
 
-  if(!rpt_info) return;
-
-  if(tuh_hid_interface_protocol(dev_addr, instance) == HID_ITF_PROTOCOL_MOUSE) {
+  if(!rpt_info) {
+    LOG("?");
+  } else if(tuh_hid_interface_protocol(dev_addr, instance) == HID_ITF_PROTOCOL_MOUSE) {
 
     if(tuh_hid_get_protocol(dev_addr, instance) == HID_PROTOCOL_BOOT) {
       ms_send_movement(report[0], report[1], report[2], report[3]);
@@ -630,11 +810,60 @@ void tuh_hid_report_received_cb(u8 dev_addr, u8 instance, u8 const* report, u16 
         printf("keyboard unknown  len: %02x\n", len);
       }
 
+    } else if(rpt_info->usage_page == HID_USAGE_PAGE_DESKTOP && rpt_info->usage == HID_USAGE_DESKTOP_GAMEPAD) {
+      // 8BitDo Wireless Adapter 2 in PSC mode (firmware v1.07)
+      if (hid_info[instance].vid == SONY_PSC_VID && hid_info[instance].pid == SONY_PSC_PID && len == 2) {
+        LOG("[%d]", len);
+        u16 flags = *(u16 const*)report;
+        // flip bits so all directions are represented by single bits
+        if((flags & 0x2000) == 0) flags ^= 0x1000;
+        if((flags & 0x0800) == 0) flags ^= 0x0400;
+        u8 psmodifiers = 0;
+        u8 psreport[16] = {0};
+        // change mapping set 0-3 with Share button
+        if((flags & 0x0100) != 0) {
+          u8 new_ps_map = curr_ps_map;
+          if (flags & 0x1) new_ps_map = 0;
+          if (flags & 0x2) new_ps_map = 1;
+          if (flags & 0x4) new_ps_map = 2;
+          if (flags & 0x8) new_ps_map = 3;
+          if (new_ps_map != curr_ps_map) {
+            LOG("<%d>", new_ps_map);
+            curr_ps_map = new_ps_map;
+          }
+          // exclude Share from flags
+          flags &= 0xFEF0;
+          // check if Option is preseed (Share+Option combination)
+          if((flags & 0x0200) != 0) {
+            // exclude Option from flags and map it to desired scancode
+            flags &= 0xFDFF;
+            psreport[9] = ps_map[curr_ps_map].ps_to_scancode[8];
+          }
+        }
+        for(u8 i = 0; i < 16; i++) {
+          u16 mask = (1 << i);
+          if((flags & mask) != 0) {
+            u8 action = ps_map[curr_ps_map].ps_to_scancode[i];
+            if (action >= 0x80) {
+              psmodifiers |= 1 << (action - 0x80);
+            } else if (action < (u8)sizeof(kb_keys)) {
+              psreport[i] = action;
+            }
+            LOG("%x", i);
+          } else {
+            LOG(".");
+          }
+        }
+        kb_report_receive(psmodifiers, psreport, 16);
+        LOG("\n");
+      } else {
+        LOG("g[%d]", len);
+      }
     } else {
       printf("keyboard unknown  usage_page: %02x  usage: %02x\n", rpt_info->usage_page, rpt_info->usage);
     }
-
   }
 
+  LOG(".");
   tuh_hid_receive_report(dev_addr, instance);
 }
